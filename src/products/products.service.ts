@@ -1,0 +1,232 @@
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { CreateProductDto } from './dto/create-product.dto';
+import { UpdateProductDto } from './dto/update-product.dto';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Product } from './entities/product.entity';
+import { FindManyOptions, Repository } from 'typeorm';
+import { Category } from 'src/categories/entities/category.entity';
+import { Farm } from 'src/farms/entities/farm.entity';
+import { ProductsPresentation } from 'src/products_presentation/entities/products_presentation.entity';
+import { GetProductsQueryDto } from './dto/get-product.dto';
+
+@Injectable()
+export class ProductsService {
+  //Porcentaje para calcular costos de logistica y transporte
+  private readonly PORCENTAJE = 0.05; // 5%
+
+  constructor(
+    @InjectRepository(Product)
+    private readonly productRepository: Repository<Product>,
+    @InjectRepository(Category)
+    private readonly categoryRepository: Repository<Category>,
+    @InjectRepository(Farm) private readonly farmRepository: Repository<Farm>,
+    @InjectRepository(ProductsPresentation)
+    private readonly presentationRepository: Repository<ProductsPresentation>,
+  ) {}
+
+  // Método reutilizable para calcular precios
+  private calcPrice(price: number) {
+    const startPrice = Number(price);
+    const logisticsCost = Math.round(startPrice * this.PORCENTAJE);
+    const transportCost = Math.round(startPrice * this.PORCENTAJE);
+    const priceSuggested = Math.round(
+      startPrice + logisticsCost + transportCost,
+    );
+
+    return { logisticsCost, transportCost, priceSuggested };
+  }
+
+  //Previsualizar precios
+  async previewPrices(price: number) {
+    return {
+      price: Number(price),
+      ...this.calcPrice(price),
+    };
+  }
+  // Generar código automático basado en municipio y categoría
+  private async generateCode(
+    categoryName: string,
+    municipalityName?: string,
+  ): Promise<string> {
+    const categoryLetter = categoryName.charAt(0).toUpperCase();
+    const municipalityLetter = municipalityName
+      ? municipalityName.charAt(0).toUpperCase()
+      : 'X';
+    const prefix = `${municipalityLetter}${categoryLetter}`;
+
+    // Buscar último producto con ese prefijo
+    const lastProduct = await this.productRepository
+      .createQueryBuilder('product')
+      .where('product.code LIKE :prefix', { prefix: `${prefix}%` })
+      .orderBy('product.code', 'DESC')
+      .getOne();
+
+    // Calcular consecutivo
+    let consecutive = 1;
+    if (lastProduct) {
+      const lastNumber = parseInt(lastProduct.code.slice(2));
+      consecutive = lastNumber + 1;
+    }
+
+    return `${prefix}${consecutive.toString().padStart(4, '0')}`;
+  }
+
+  //Crear producto
+  async create(createProductDto: CreateProductDto) {
+    // Consultas en paralelo
+    const [category, presentation] = await Promise.all([
+      this.categoryRepository.findOneBy({ id: createProductDto.categoryId }),
+      this.presentationRepository.findOneBy({
+        id: createProductDto.presentationId,
+      }),
+    ]);
+
+    // Validaciones obligatorias
+    if (!category) {
+      throw new NotFoundException(['La categoría no existe']);
+    }
+
+    if (!presentation) {
+      throw new NotFoundException(['La presentación no existe']);
+    }
+
+    // Inicializar farm como null
+    let farm: Farm | null = null;
+    let municipalityName: string | undefined;
+
+    // Si se proporciona farmId, buscar y validar
+    if (createProductDto.farmId) {
+      const foundFarm = await this.farmRepository.findOne({
+        where: { id: createProductDto.farmId },
+        relations: { municipality: true },
+      });
+
+      if (!foundFarm) {
+        throw new NotFoundException(['La finca no existe']);
+      }
+
+      farm = foundFarm;
+
+      if (!farm.municipality) {
+        throw new NotFoundException(['La finca no tiene municipio asignado']);
+      }
+
+      municipalityName = farm.municipality.name;
+    }
+
+    // Generar código
+    const code = await this.generateCode(category.name, municipalityName);
+
+    // Calcular precios automáticamente
+    const { logisticsCost, transportCost, priceSuggested } = this.calcPrice(
+      createProductDto.price,
+    );
+
+    const product = this.productRepository.create({
+      ...createProductDto,
+      code,
+      category,
+      farm: farm ?? undefined,
+      presentation,
+      costLogistics: logisticsCost,
+      costTransport: transportCost,
+      priceSuggested,
+      priceFinal: createProductDto.priceFinal ?? priceSuggested,
+    });
+
+    return this.productRepository.save(product);
+  }
+
+  // Obtener todos los productos con filtros y paginación
+  async findAll(query: GetProductsQueryDto) {
+    const take = query.take ? Number(query.take) : 10;
+    const skip = query.skip ? Number(query.skip) : 0;
+    //Configuración de la consulta
+    const options: FindManyOptions<Product> = {
+      relations: { category: true, farm: true, presentation: true },
+      order: { id: 'DESC' },
+      take,
+      skip,
+    };
+    //Filtrar productos por categoria
+    if (query.category_id) {
+      options.where = {
+        category: { id: Number(query.category_id) },
+      };
+    }
+    //Obtener todos los productos
+    const [products, total] =
+      await this.productRepository.findAndCount(options);
+
+    return { products, total };
+  }
+
+  //filtrar prodcuto por ID
+  async findOne(id: number) {
+    const product = await this.productRepository.findOne({
+      where: { id },
+      //Relacionar categoria al momento de filtrar el producto por ID, pero si son bastantes datos es mejor no relacionar
+      relations: { category: true, farm: true, presentation: true },
+    });
+    if (!product) {
+      throw new NotFoundException(
+        `El producto con el ID: ${id} no fue encontrado`,
+      );
+    }
+    return product;
+  }
+  //actualizar prodcuto
+  async update(id: number, updateProductDto: UpdateProductDto) {
+    const product = await this.findOne(id);
+    Object.assign(product, updateProductDto);
+    //Actualizar el precio
+    if (updateProductDto.price) {
+      const { logisticsCost, transportCost, priceSuggested } = this.calcPrice(
+        updateProductDto.price,
+      );
+      product.costLogistics = logisticsCost;
+      product.costTransport = transportCost;
+      product.priceSuggested = priceSuggested;
+    }
+    //Actualizar la categoria
+    if (updateProductDto.categoryId) {
+      const category = await this.categoryRepository.findOneBy({
+        id: updateProductDto.categoryId,
+      });
+      if (!category) {
+        const errors: string[] = [];
+        errors.push('La categoria no existe');
+        throw new NotFoundException(errors);
+      }
+      product.category = category;
+    }
+    //Actualizar la finca
+    if (updateProductDto.farmId) {
+      const farm = await this.farmRepository.findOne({
+        where: { id: updateProductDto.farmId },
+        relations: { municipality: true },
+      });
+      if (!farm) {
+        throw new NotFoundException(['La finca no existe']);
+      }
+      product.farm = farm;
+    }
+    //Actualizar la presentacion
+    if (updateProductDto.presentationId) {
+      const presentation = await this.presentationRepository.findOneBy({
+        id: updateProductDto.presentationId,
+      });
+      if (!presentation) {
+        throw new NotFoundException(['La presentación no existe']);
+      }
+      product.presentation = presentation;
+    }
+    return await this.productRepository.save(product);
+  }
+  //eliminar prodcuto
+  async remove(id: number) {
+    const product = await this.findOne(id);
+    await this.productRepository.remove(product);
+    return { message: 'Producto eliminado correctamente' };
+  }
+}
